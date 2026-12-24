@@ -44,6 +44,14 @@ const turn = (text = SUMMARY): CockpitEvent[] => {
   return record(started(), ...answered('x1', '01', text), asked, compacted('x2', '02'), ...rest);
 };
 const AT = '2026-12-24T10:01:11.5Z';
+const ended = () => ev('run.ended', '09:00');
+// The same turn with the summary prepared ahead: a tool call runs on the full
+// history before the compacted one.
+const preparedAhead = (): CockpitEvent[] => {
+  const [s, a, b, c, ...rest] = turn();
+  const working = [ev('model.requested', '01:20', { exchange: 'w' }), ev('model.responded', '01:30', { exchange: 'w', status: 200 })];
+  return record(s, a, b, c, ...working, ...rest);
+};
 
 const session = (events: CockpitEvent[]): SessionDetail => {
   const [t] = buildTurns('s', events);
@@ -79,19 +87,38 @@ describe('compactedAfter', () => {
     expect(compactedAfter(turn(), '2026-12-24T10:01:11.500Z')).toBe(true);
   });
 
-  it('is false when the next call went on without a compaction', () => {
-    expect(compactedAfter(turn().filter((e) => e.kind !== 'history.compacted'), AT)).toBe(false);
+  // Claude Code can prepare the summary ahead, and go on working until the
+  // context is full. Only then does a call carry it.
+  it('is true when other calls ran between the summary and the compaction', () => {
+    expect(compactedAfter(preparedAhead(), AT)).toBe(true);
   });
 
-  it('is not known until the next call has a reply', () => {
+  it('gives a compaction to the last summary before it', () => {
+    const [asked, ...rest] = answered('x3', '03', 'Done.');
+    const events = record(started(), ...answered('x1', '01', SUMMARY), ...answered('x2', '02', '<summary>Newer.</summary>'), asked, compacted('x3', '03'), ...rest);
+    expect(compactedAfter(events, AT)).toBe(false);
+    expect(compactedAfter(events, '2026-12-24T10:02:11.5Z')).toBe(true);
+  });
+
+  it('is not known while the run goes on without a compaction, and false once it ended', () => {
     const plain = turn().filter((e) => e.kind !== 'history.compacted');
     expect(compactedAfter(plain.slice(0, 4), AT)).toBeUndefined();
-    expect(compactedAfter(plain.slice(0, 5), AT)).toBeUndefined();
+    expect(compactedAfter(plain, AT)).toBeUndefined();
+    expect(compactedAfter(record(...plain, ended()), AT)).toBe(false);
   });
 
-  it('passes over a side call and a probe between the two', () => {
+  // Services before 0.7.0 could record history.compacted on a side call.
+  it('does not count a side call or a probe recorded as compacted', () => {
+    const [s, a, b, c, ...rest] = turn().filter((e) => e.kind !== 'history.compacted');
+    for (const mark of [{ side: true }, { probe: true }]) {
+      const beside = [ev('model.requested', '01:30', { exchange: 'b', ...mark }), ev('history.compacted', '01:31', { exchange: 'b', ...mark })];
+      expect(compactedAfter(record(s, a, b, c, ...beside, ...rest, ended()), AT)).toBe(false);
+    }
+  });
+
+  it('does not take a side call’s summary, such as a subagent’s, for a newer one', () => {
     const [s, a, b, c, ...rest] = turn();
-    const beside = [ev('model.requested', '01:30', { exchange: 'side', side: true }), ev('model.requested', '01:31', { exchange: 'probe', probe: true })];
+    const beside = [ev('model.requested', '01:30', { exchange: 'b', side: true }), ev('model.responded', '01:40', { exchange: 'b', side: true, status: 200, text: SUMMARY })];
     expect(compactedAfter(record(s, a, b, c, ...beside, ...rest), AT)).toBe(true);
   });
 
@@ -111,6 +138,12 @@ describe('the summary in the conversation', () => {
     expect(r.container.textContent).not.toContain('Primary Request');
     const replies = [...r.container.querySelectorAll('.tb .m-agent')];
     expect(replies.map((x) => x.textContent)).toEqual([expect.stringContaining('The parser is fixed.')]);
+  });
+
+  it('folds one prepared ahead of the compaction', async () => {
+    const r = await chat(preparedAhead());
+    expect(fold(r.container)?.textContent).toContain('History compacted');
+    expect(r.container.textContent).not.toContain('Primary Request');
   });
 
   it('opens on a click, without its tags, and closes again', async () => {
@@ -195,6 +228,14 @@ describe('getTurnText marks a history summary', () => {
     state.events = turn().slice(0, 6);
     expect((await src.getTurnText('s', 'T1')).replies?.[0].summary).toBeDefined();
     expect(reads.events).toBe(2);
+  });
+
+  it('stops asking once the run ended without a compaction', async () => {
+    const events = record(...turn().filter((e) => e.kind !== 'history.compacted'), ended());
+    const { reads, src } = service({ replies: both, events });
+    await src.getTurnText('s', 'T1');
+    expect((await src.getTurnText('s', 'T1')).replies?.[0].summary).toBeUndefined();
+    expect(reads.events).toBe(1);
   });
 
   it('keeps the turn’s text when its events cannot be read', async () => {
