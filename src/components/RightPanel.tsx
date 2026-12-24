@@ -629,7 +629,7 @@ const TurnPanel: React.FC<TurnPanelProps> = ({
             {/* Each earlier answer first, oldest first, as the chat shows them. */}
             {earlierAnswers.map((a, i) =>
               a.summary !== undefined ? (
-                <HistorySummary key={i} summary={a.summary} time={a.time} files={{ session: turn.sessionId, workspace: session?.workspace, folder: turn.folder }} />
+                <HistorySummary key={`${turn.id} ${a.time}`} summary={a.summary} time={a.time} files={{ session: turn.sessionId, workspace: session?.workspace, folder: turn.folder }} />
               ) : (
                 <React.Fragment key={i}>
                   <div className="m-agent md-reply result-md earlier">

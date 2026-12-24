@@ -23,8 +23,9 @@ const OPENING = /^\s*(?:<analysis>[\s\S]*?<\/analysis>\s*)?<summary>/;
 export function summaryText(text: string): string | undefined {
   const open = OPENING.exec(text);
   if (!open) return undefined;
-  // The last closing tag is the summary's own: its text can quote one.
-  const inner = text.slice(open[0].length).replace(/<\/summary>(?![\s\S]*<\/summary>)/, '').trim();
+  // The summary's own closing tag ends a line, and is the last that does. Its
+  // text can quote one.
+  const inner = text.slice(open[0].length).replace(/^([\s\S]*)<\/summary>[ \t]*(?=\n|$)/, '$1').trim();
   return inner === '' ? undefined : inner;
 }
 

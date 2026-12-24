@@ -3,7 +3,7 @@
 // it writes ends like an answer, so the API lists it among the turn's
 // replies. The chat folds it to one line. A reply is that summary only when
 // its shape and the record's history.compacted both say so (#204).
-import { act } from 'react';
+import { act, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { ConvoColumn } from '../components/ConvoColumn';
@@ -75,6 +75,10 @@ describe('summaryText', () => {
 
   it('keeps a closing tag the summary quotes', () => {
     expect(summaryText('<summary>\nIt ends with `</summary>`.\n</summary>')).toBe('It ends with `</summary>`.');
+  });
+
+  it('keeps a quoted closing tag when the summary was never closed', () => {
+    expect(summaryText('<summary>\nUse `</summary>` to close it')).toBe('Use `</summary>` to close it');
   });
 
   it('is undefined for a reply that only mentions the tag, or holds nothing', () => {
@@ -195,6 +199,23 @@ describe('the summary in the conversation', () => {
     const r = await render(<RightPanel turn={s.turnsList[0]} session={s} totalTurns={1} />);
     expect(fold(r.container)?.textContent).toContain('History compacted');
     expect(r.container.textContent).not.toContain('Primary Request');
+  });
+
+  it('starts folded in the turn panel for each turn', async () => {
+    const s = session(turn());
+    let pick: (t: Turn) => void = () => {};
+    const Panel = () => {
+      const [t, set] = useState<Turn>(s.turnsList[0]);
+      pick = set;
+      return <RightPanel turn={t} session={s} totalTurns={2} />;
+    };
+    const r = await render(<Panel />);
+    await act(async () => fold(r.container)!.click());
+    // The same turn read again stays open; another one starts folded.
+    await act(async () => pick({ ...s.turnsList[0] }));
+    expect(fold(r.container)?.getAttribute('aria-expanded')).toBe('true');
+    await act(async () => pick({ ...s.turnsList[0], id: 'T2' }));
+    expect(fold(r.container)?.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('stays in the turn panel when the turn ended on it', async () => {
@@ -320,5 +341,23 @@ describe('a turn that compacts while it is on screen', () => {
     await flushTurns();
     await until(() => fold(convo()) !== null, 'the summary folded');
     expect(convo().textContent).not.toContain('Primary Request');
+  });
+
+  // The text was read before the event, and nothing else says it is out of date.
+  it('folds the summary when history.compacted arrives while the session loads', async () => {
+    const first = anEvent({ session: 's1', kind: 'turn.started', turn: 'T1', text: 'hello' });
+    const row = { id: 'T1', sessionId: 's1', turnNumber: 1, startedAt: first.time, prompt: '', state: 'working', usage: null, costUsd: null, costComplete: true } as Turn;
+    const reads: ((t: TurnText) => void)[] = [];
+    const { source, push } = liveReplay([first], {
+      getTurns: async () => ({ turns: [row] }),
+      getTurnText: () => new Promise<TurnText>((done) => reads.push(done)),
+    } as Partial<DataSource>);
+    const r = await render(<App dataSource={source} />);
+    await until(() => reads.length === 1, 'the first read of the text');
+    push(anEvent({ session: 's1', kind: 'history.compacted', turn: 'T1', exchange: 'x2' }));
+    await act(async () => reads[0]({ prompt: 'hello', replies: [{ text: SUMMARY, time: AT }] }));
+    await until(() => reads.length === 2, 'the text read again');
+    await act(async () => reads[1]({ prompt: 'hello', replies: [{ text: SUMMARY, time: AT, summary: summaryText(SUMMARY) }] }));
+    await until(() => fold(r.container.querySelector('#convo')!) !== null, 'the summary folded');
   });
 });
