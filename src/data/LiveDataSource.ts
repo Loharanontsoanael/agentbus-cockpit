@@ -7,6 +7,7 @@ import { hasIntegrations, IntegrationsApi, integrationsApi } from './integration
 import { AgentCreate, AgentPackage, packageOf, packagesOf, PackageSummary } from './packages';
 import { opensOwnWorkspace, sessionStartBody } from './sessionStart';
 import {
+  Answer,
   QueuedTurn,
   ConnectView,
   SecretStatus,
@@ -56,6 +57,7 @@ import { BrowseHttp, FolderListing, listFolder, makeFolder } from './folderBrows
 import { Compaction, Policy, SettingsInfo, Versioned } from './settings';
 import { COMMAND_KINDS, shellRun } from './shell';
 import { ApiTurn } from './jobs';
+import { compactedAfter, summaryText } from './historySummary';
 import { extractCleanPrompt, turnDetail, turnOrigin } from './turns';
 import { stateWordOf, turnOver, turnState, withTurnState } from './turnState';
 import { statusError } from './turnNotReady';
@@ -197,6 +199,9 @@ export class LiveDataSource implements DataSource {
   private folderCheckPollMs: number;
   private folderCheckTimeoutMs: number;
   // The session-list read in flight, and the one read queued after it.
+  // Whether the history was compacted right after a reply with a summary's
+  // shape, by session, turn and time (markReplies).
+  private compacted = new Map<string, boolean>();
   private listRunning: Promise<Snapshot> | null = null;
   private listNext: Promise<Snapshot> | null = null;
 
@@ -542,9 +547,31 @@ export class LiveDataSource implements DataSource {
     return {
       prompt: extractCleanPrompt(t?.prompt ?? ''),
       reply: t?.reply || undefined,
-      replies: replies.length ? replies : undefined,
+      replies: replies.length ? await this.markReplies(session, turn, replies) : undefined,
       output: typeof t?.output === 'string' && t.output !== '' ? t.output : undefined,
     };
+  }
+
+  // The turn's replies, each history summary among them marked. The single
+  // turn does not say which reply is one; the turn's events do. Only a reply
+  // with a summary's shape costs that read, and once the record has settled it
+  // the answer is kept: a running turn's text is read again on every call.
+  private async markReplies(session: string, turn: string, replies: Answer[]): Promise<Answer[]> {
+    const key = (a: Answer) => `${session}\n${turn}\n${a.time}`;
+    const open = replies.filter((a) => summaryText(a.text) !== undefined && !this.compacted.has(key(a)));
+    if (open.length > 0) {
+      try {
+        const events = (await this.getTurn(session, turn))?.events ?? [];
+        for (const a of open) {
+          const was = compactedAfter(events, a.time);
+          if (was !== undefined) this.compacted.set(key(a), was);
+        }
+      } catch (err) {
+        // The replies are still the turn's text: shown as they are.
+        console.warn(`Reading turn ${turn} events failed:`, err);
+      }
+    }
+    return replies.map((a) => (this.compacted.get(key(a)) ? { ...a, summary: summaryText(a.text) } : a));
   }
 
   // GET /api/v0/agents: the saved agents, in the order they were made.

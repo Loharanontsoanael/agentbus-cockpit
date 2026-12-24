@@ -185,7 +185,7 @@ const TURN_LIST_KINDS = new Set([
 // output (run.ended). A runner can hand its record to control after control
 // ended the turn's job, so these can come after the turn already reads
 // completed. On each, a text read before it is out of date and is read again.
-const TEXT_KINDS = new Set(['model.responded', 'turn.completed', 'run.ended']);
+const TEXT_KINDS = new Set(['model.responded', 'turn.completed', 'history.compacted', 'run.ended']);
 
 // Kinds that change what applying a conversation would write: a turn's job
 // ended, its changes recorded, or an apply done. On these the preview is read

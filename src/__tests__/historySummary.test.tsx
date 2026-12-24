@@ -1,0 +1,248 @@
+// @vitest-environment jsdom
+// When Claude Code compacts its history in the middle of a turn, the summary
+// it writes ends like an answer, so the API lists it among the turn's
+// replies. The chat folds it to one line. A reply is that summary only when
+// its shape and the record's history.compacted both say so (#204).
+import { act } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import { ConvoColumn } from '../components/ConvoColumn';
+import { RightPanel } from '../components/RightPanel';
+import { compactedAfter, summaryText } from '../data/historySummary';
+import { LiveDataSource } from '../data/LiveDataSource';
+import { buildTurns, createEmptyUsage, turnDetail } from '../data/turns';
+import { CockpitEvent, DataSource, SessionDetail, Turn, TurnText } from '../types';
+import { ev as anEvent, flushTurns, liveReplay, render, unmountAll, until } from './helpers';
+
+afterEach(() => {
+  unmountAll();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  document.body.innerHTML = '';
+});
+
+const SUMMARY = '<analysis>\nWhat I looked at.\n</analysis>\n\n<summary>\n1. Primary Request and Intent:\n   Fix the parser.\n</summary>';
+
+let n = 0;
+const ev = (kind: string, time: string, f: Partial<CockpitEvent> = {}): CockpitEvent =>
+  ({ id: `e${++n}`, kind, time: `2026-12-24T10:${time}Z`, session: 's', turn: 'T1', ...f }) as CockpitEvent;
+// The record's order is its seq: number the events as they are listed.
+const record = (...events: CockpitEvent[]): CockpitEvent[] => events.map((e, i) => ({ ...e, seq: i + 1 }));
+
+// One model call that ends the way an answer does.
+const answered = (x: string, minute: string, text: string): CockpitEvent[] => [
+  ev('model.requested', `${minute}:00`, { exchange: x }),
+  ev('model.responded', `${minute}:10`, { exchange: x, text, status: 200 }),
+  ev('turn.completed', `${minute}:11.5`, { exchange: x }),
+];
+const compacted = (x: string, minute: string) => ev('history.compacted', `${minute}:01`, { exchange: x });
+
+// A turn: the summary, then the call after it, compacted, which answers.
+const started = () => ev('turn.started', '00:00', { text: 'fix the parser', agent: 'claude' });
+const turn = (text = SUMMARY): CockpitEvent[] => {
+  const [asked, ...rest] = answered('x2', '02', 'The parser is fixed.');
+  return record(started(), ...answered('x1', '01', text), asked, compacted('x2', '02'), ...rest);
+};
+const AT = '2026-12-24T10:01:11.5Z';
+
+const session = (events: CockpitEvent[]): SessionDetail => {
+  const [t] = buildTurns('s', events);
+  return { id: 's', title: 's', agent: 'claude', turns: 1, turnsList: [{ ...t, detail: turnDetail(events) }], usage: createEmptyUsage() } as unknown as SessionDetail;
+};
+const chat = (events: CockpitEvent[]) => render(<ConvoColumn session={session(events)} selectedTurn={null} onSelectTurn={() => {}} />);
+const fold = (c: ParentNode) => c.querySelector<HTMLButtonElement>('.m-summary button[aria-expanded]');
+
+describe('summaryText', () => {
+  it('reads the summary without its tags and its analysis', () => {
+    expect(summaryText(SUMMARY)).toBe('1. Primary Request and Intent:\n   Fix the parser.');
+    expect(summaryText('<summary>Short.</summary>')).toBe('Short.');
+  });
+
+  it('keeps what follows the closing tag, and a summary that was never closed', () => {
+    expect(summaryText('<summary>One.</summary>\nTwo.')).toBe('One.\nTwo.');
+    expect(summaryText('<summary>\nCut off')).toBe('Cut off');
+  });
+
+  it('is undefined for a reply that only mentions the tag, or holds nothing', () => {
+    for (const text of ['Use `<summary>` in HTML.', '```html\n<summary>x</summary>\n```', '<details><summary>x</summary></details>', '<summary></summary>', '']) {
+      expect(summaryText(text), text).toBeUndefined();
+    }
+  });
+});
+
+describe('compactedAfter', () => {
+  it('is true when the call right after the answer was compacted', () => {
+    expect(compactedAfter(turn(), AT)).toBe(true);
+  });
+
+  it('matches the answer by instant, however its time is written', () => {
+    expect(compactedAfter(turn(), '2026-12-24T10:01:11.500Z')).toBe(true);
+  });
+
+  it('is false when the next call went on without a compaction', () => {
+    expect(compactedAfter(turn().filter((e) => e.kind !== 'history.compacted'), AT)).toBe(false);
+  });
+
+  it('is not known until the next call has a reply', () => {
+    const plain = turn().filter((e) => e.kind !== 'history.compacted');
+    expect(compactedAfter(plain.slice(0, 4), AT)).toBeUndefined();
+    expect(compactedAfter(plain.slice(0, 5), AT)).toBeUndefined();
+  });
+
+  it('passes over a side call and a probe between the two', () => {
+    const [s, a, b, c, ...rest] = turn();
+    const beside = [ev('model.requested', '01:30', { exchange: 'side', side: true }), ev('model.requested', '01:31', { exchange: 'probe', probe: true })];
+    expect(compactedAfter(record(s, a, b, c, ...beside, ...rest), AT)).toBe(true);
+  });
+
+  it('a later compaction says nothing of an earlier answer', () => {
+    const [asked, ...rest] = answered('x3', '03', 'Done.');
+    const events = record(started(), ...answered('x1', '01', 'First.'), ...answered('x2', '02', SUMMARY), asked, compacted('x3', '03'), ...rest);
+    expect(compactedAfter(events, AT)).toBe(false);
+    expect(compactedAfter(events, '2026-12-24T10:02:11.5Z')).toBe(true);
+  });
+});
+
+describe('the summary in the conversation', () => {
+  it('shows as one folded line, and the answer as before', async () => {
+    const r = await chat(turn());
+    expect(fold(r.container)?.textContent).toContain('History compacted');
+    expect(fold(r.container)?.getAttribute('aria-expanded')).toBe('false');
+    expect(r.container.textContent).not.toContain('Primary Request');
+    const replies = [...r.container.querySelectorAll('.tb .m-agent')];
+    expect(replies.map((x) => x.textContent)).toEqual([expect.stringContaining('The parser is fixed.')]);
+  });
+
+  it('opens on a click, without its tags, and closes again', async () => {
+    const r = await chat(turn());
+    await act(async () => fold(r.container)!.click());
+    expect(fold(r.container)?.getAttribute('aria-expanded')).toBe('true');
+    const text = r.container.querySelector('.m-summary')!.textContent!;
+    expect(text).toContain('Primary Request and Intent');
+    expect(text).not.toMatch(/<\/?(summary|analysis)>/);
+    await act(async () => fold(r.container)!.click());
+    expect(r.container.textContent).not.toContain('Primary Request');
+  });
+
+  it('folds each summary of a turn that compacted twice', async () => {
+    const [asked2, ...rest2] = answered('x2', '02', '<summary>The second one.</summary>');
+    const [asked3, ...rest3] = answered('x3', '03', 'Done.');
+    const r = await chat(record(started(), ...answered('x1', '01', SUMMARY), asked2, compacted('x2', '02'), ...rest2, asked3, compacted('x3', '03'), ...rest3));
+    expect(r.container.querySelectorAll('.m-summary')).toHaveLength(2);
+    expect(r.container.querySelectorAll('.tb .m-agent')).toHaveLength(1);
+  });
+
+  // Never hide what the agent said to the person.
+  it('leaves an answer that opens with the tag when nothing was compacted', async () => {
+    const r = await chat(turn().filter((e) => e.kind !== 'history.compacted'));
+    expect(fold(r.container)).toBeNull();
+    expect(r.container.textContent).toContain('Primary Request');
+  });
+
+  it('leaves an ordinary answer before a call recorded as compacted, as services before 0.6.16 did', async () => {
+    const r = await chat(turn('The build is running.'));
+    expect(fold(r.container)).toBeNull();
+    expect(r.container.textContent).toContain('The build is running.');
+  });
+
+  it('folds in the turn panel too', async () => {
+    const s = session(turn());
+    const r = await render(<RightPanel turn={s.turnsList[0]} session={s} totalTurns={1} />);
+    expect(fold(r.container)?.textContent).toContain('History compacted');
+    expect(r.container.textContent).not.toContain('Primary Request');
+  });
+});
+
+describe('getTurnText marks a history summary', () => {
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  // A service that answers the single turn and its events, and counts the
+  // reads of each.
+  function service(state: { replies: { text: string; time: string }[]; events: CockpitEvent[]; fail?: boolean }) {
+    const reads = { turn: 0, events: 0 };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        if (new URL(input).pathname.endsWith('/events')) {
+          reads.events++;
+          return state.fail ? new Response('{"error":"no"}', { status: 500 }) : json({ store: 'st', events: state.events, next_after: null });
+        }
+        reads.turn++;
+        return json({ turn: { id: 'T1', session: 's', prompt: 'p', reply: state.replies.at(-1)?.text, replies: state.replies } });
+      })
+    );
+    return { reads, src: new LiveDataSource({ baseUrl: 'http://127.0.0.1:1' }) };
+  }
+  const both = [{ text: SUMMARY, time: AT }, { text: 'The parser is fixed.', time: '2026-12-24T10:02:11.5Z' }];
+
+  it('marks it from the turn’s events, and reads them once', async () => {
+    const { reads, src } = service({ replies: both, events: turn() });
+    const t = await src.getTurnText('s', 'T1');
+    expect(t.replies?.map((r) => r.summary)).toEqual(['1. Primary Request and Intent:\n   Fix the parser.', undefined]);
+    await src.getTurnText('s', 'T1');
+    expect(reads).toEqual({ turn: 2, events: 1 });
+  });
+
+  it('reads no events for a turn whose replies have no summary’s shape', async () => {
+    const { reads, src } = service({ replies: [both[1]], events: turn() });
+    await src.getTurnText('s', 'T1');
+    expect(reads.events).toBe(0);
+  });
+
+  it('asks again while the record cannot say yet', async () => {
+    const state = { replies: both.slice(0, 1), events: turn().slice(0, 4) };
+    const { reads, src } = service(state);
+    expect((await src.getTurnText('s', 'T1')).replies?.[0].summary).toBeUndefined();
+    state.events = turn().slice(0, 6);
+    expect((await src.getTurnText('s', 'T1')).replies?.[0].summary).toBeDefined();
+    expect(reads.events).toBe(2);
+  });
+
+  it('keeps the turn’s text when its events cannot be read', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { src } = service({ replies: both, events: [], fail: true });
+    const t = await src.getTurnText('s', 'T1');
+    expect(t.replies).toEqual(both);
+    expect(warn).toHaveBeenCalledOnce();
+    warn.mockRestore();
+  });
+});
+
+describe('a turn that compacts while it is on screen', () => {
+  beforeEach(() => vi.useFakeTimers());
+
+  it('folds the summary when history.compacted arrives, before the next reply', async () => {
+    const first = anEvent({ session: 's1', kind: 'turn.started', turn: 'T0', text: 'first' });
+    const row = (id: string, n: number, state: string) =>
+      ({ id, sessionId: 's1', turnNumber: n, startedAt: first.time, prompt: '', state, usage: null, costUsd: null, costComplete: true }) as Turn;
+    let on = false;
+    let text: TurnText = { prompt: 'hello' };
+    const { source, push } = liveReplay([first, anEvent({ session: 's1', kind: 'run.ended', turn: 'T0' })], {
+      getTurns: async () => ({ turns: [row('T0', 1, 'completed'), ...(on ? [row('T1', 2, 'working')] : [])] }),
+      getTurnText: async (_s: string, id: string) => (id === 'T1' ? text : { prompt: 'first', reply: 'First reply' }),
+    } as Partial<DataSource>);
+    const r = await render(<App dataSource={source} />);
+    const convo = () => r.container.querySelector('#convo')!;
+    await until(() => !!convo()?.textContent?.includes('First reply'), 'the session on screen');
+    on = true;
+    push(anEvent({ session: 's1', kind: 'turn.started', turn: 'T1', text: 'hello' }));
+    await until(() => !!convo().textContent?.includes('hello'), 'the turn on screen');
+
+    text = { prompt: 'hello', reply: SUMMARY, replies: [{ text: SUMMARY, time: AT }] };
+    push(anEvent({ session: 's1', kind: 'model.requested', turn: 'T1', exchange: 'x1' }));
+    push(anEvent({ session: 's1', kind: 'model.responded', turn: 'T1', exchange: 'x1', status: 200, text: SUMMARY }));
+    push(anEvent({ session: 's1', kind: 'turn.completed', turn: 'T1', exchange: 'x1' }));
+    await flushTurns();
+
+    // The next call starts. A read made now finds no compaction recorded yet.
+    push(anEvent({ session: 's1', kind: 'model.requested', turn: 'T1', exchange: 'x2' }));
+    await flushTurns();
+    expect(fold(convo())).toBeNull();
+
+    // Only history.compacted says there is something new to read.
+    text = { prompt: 'hello', replies: [{ text: SUMMARY, time: AT, summary: summaryText(SUMMARY) }] };
+    push(anEvent({ session: 's1', kind: 'history.compacted', turn: 'T1', exchange: 'x2' }));
+    await flushTurns();
+    await until(() => fold(convo()) !== null, 'the summary folded');
+    expect(convo().textContent).not.toContain('Primary Request');
+  });
+});
