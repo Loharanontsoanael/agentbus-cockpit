@@ -1,5 +1,4 @@
 import { Answer, CockpitEvent } from '../types';
-import { compareApiTime } from './apiTime';
 
 // When Claude Code compacts its history in the middle of a turn, it asks the
 // model for a summary. That reply ends like an answer, so the record holds a
@@ -13,7 +12,8 @@ import { compareApiTime } from './apiTime';
 //     newer summary between the two. It need not be the next call: Claude Code
 //     can prepare the summary ahead and work on until its context is full.
 //     Services before 0.6.16 also stored that event on calls nothing had
-//     compacted.
+//     compacted, and every service stores it on each call after a compaction,
+//     not only on the first.
 // Codex's compaction ends no turn, so it never is an answer.
 
 const OPENING = /^\s*(?:<analysis>[\s\S]*?<\/analysis>\s*)?<summary>/;
@@ -23,28 +23,28 @@ const OPENING = /^\s*(?:<analysis>[\s\S]*?<\/analysis>\s*)?<summary>/;
 export function summaryText(text: string): string | undefined {
   const open = OPENING.exec(text);
   if (!open) return undefined;
-  const inner = text.slice(open[0].length).replace('</summary>', '').trim();
+  // The last closing tag is the summary's own: its text can quote one.
+  const inner = text.slice(open[0].length).replace(/<\/summary>(?![\s\S]*<\/summary>)/, '').trim();
   return inner === '' ? undefined : inner;
 }
 
 // Whether the turn's history was compacted after the answer completed at
-// `time`, and that answer is the last summary before it. Undefined while the
-// record cannot say yet: the run goes on and may still compact. events are one
-// turn's, in the record's order.
-export function compactedAfter(events: CockpitEvent[], time: string): boolean | undefined {
-  const exchange = events.find((e) => e.kind === 'turn.completed' && e.exchange && compareApiTime(e.time, time) === 0)?.exchange;
-  if (!exchange) return undefined;
+// `time`, and that answer is the last summary before it. False also while
+// that has not happened yet: the event can still come. events are one turn's,
+// in the record's order.
+export function compactedAfter(events: CockpitEvent[], time: string): boolean {
+  // The same instant, not the same text: an event's time has the service's own
+  // offset, a reply's is in UTC.
+  const instant = Date.parse(time);
+  const exchange = events.find((e) => e.kind === 'turn.completed' && e.exchange && Date.parse(e.time) === instant)?.exchange;
   // A side call runs beside the agent's own line: it carries no history of it.
   const calls = events.filter((e) => e.kind === 'model.requested' && !e.side && !e.probe).map((e) => e.exchange);
-  const at = calls.indexOf(exchange);
-  if (at < 0) return undefined;
+  const at = exchange ? calls.indexOf(exchange) : -1;
+  if (at < 0) return false;
   const compacted = new Set(events.filter((e) => e.kind === 'history.compacted').map((e) => e.exchange));
   const summaries = new Set(events.filter((e) => e.kind === 'model.responded' && summaryText(e.text ?? '') !== undefined).map((e) => e.exchange));
-  for (const call of calls.slice(at + 1)) {
-    if (compacted.has(call)) return true;
-    if (summaries.has(call)) return false;
-  }
-  return events.some((e) => e.kind === 'run.ended') ? false : undefined;
+  const next = calls.slice(at + 1).find((call) => compacted.has(call) || summaries.has(call));
+  return next !== undefined && compacted.has(next);
 }
 
 // The answers, each history summary among them marked with its text.

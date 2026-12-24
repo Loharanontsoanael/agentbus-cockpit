@@ -355,6 +355,10 @@ const TurnPanel: React.FC<TurnPanelProps> = ({
       </section>
     );
   }
+  // The last answer is the turn's reply, shown on its own, unless it is a
+  // history summary: a turn can end right after a compaction.
+  const answers = turn.answers ?? detail.answers ?? [];
+  const earlierAnswers = answers.at(-1)?.summary === undefined ? answers.slice(0, -1) : answers;
 
   // `isOpen` is the row's own computed state: a ledger row can be open through
   // its request or through its reply or result.
@@ -623,7 +627,7 @@ const TurnPanel: React.FC<TurnPanelProps> = ({
                 Prefer it so a turn's whole reply is not replaced by the events'
                 partial text. */}
             {/* Each earlier answer first, oldest first, as the chat shows them. */}
-            {(turn.answers ?? detail.answers ?? []).slice(0, -1).map((a, i) =>
+            {earlierAnswers.map((a, i) =>
               a.summary !== undefined ? (
                 <HistorySummary key={i} summary={a.summary} time={a.time} files={{ session: turn.sessionId, workspace: session?.workspace, folder: turn.folder }} />
               ) : (

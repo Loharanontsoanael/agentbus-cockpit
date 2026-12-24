@@ -35,6 +35,8 @@ const answered = (x: string, minute: string, text: string): CockpitEvent[] => [
   ev('model.responded', `${minute}:10`, { exchange: x, text, status: 200 }),
   ev('turn.completed', `${minute}:11.5`, { exchange: x }),
 ];
+// The same event as a service at UTC+3 writes it.
+const atOffset = (e: CockpitEvent): CockpitEvent => ({ ...e, time: e.time.replace('T10:', 'T13:').replace('Z', '+03:00') });
 const compacted = (x: string, minute: string) => ev('history.compacted', `${minute}:01`, { exchange: x });
 
 // A turn: the summary, then the call after it, compacted, which answers.
@@ -71,6 +73,10 @@ describe('summaryText', () => {
     expect(summaryText('<summary>\nCut off')).toBe('Cut off');
   });
 
+  it('keeps a closing tag the summary quotes', () => {
+    expect(summaryText('<summary>\nIt ends with `</summary>`.\n</summary>')).toBe('It ends with `</summary>`.');
+  });
+
   it('is undefined for a reply that only mentions the tag, or holds nothing', () => {
     for (const text of ['Use `<summary>` in HTML.', '```html\n<summary>x</summary>\n```', '<details><summary>x</summary></details>', '<summary></summary>', '']) {
       expect(summaryText(text), text).toBeUndefined();
@@ -87,6 +93,12 @@ describe('compactedAfter', () => {
     expect(compactedAfter(turn(), '2026-12-24T10:01:11.500Z')).toBe(true);
   });
 
+  // The service writes an event's time with its own offset, a reply's in UTC.
+  it('matches the answer when the service is not on UTC', () => {
+    expect(compactedAfter(turn().map(atOffset), AT)).toBe(true);
+    expect(compactedAfter(turn().map(atOffset), '2026-12-24T10:01:12.5Z')).toBe(false);
+  });
+
   // Claude Code can prepare the summary ahead, and go on working until the
   // context is full. Only then does a call carry it.
   it('is true when other calls ran between the summary and the compaction', () => {
@@ -100,10 +112,10 @@ describe('compactedAfter', () => {
     expect(compactedAfter(events, '2026-12-24T10:02:11.5Z')).toBe(true);
   });
 
-  it('is not known while the run goes on without a compaction, and false once it ended', () => {
+  it('is false while nothing was compacted, and once the run ended so', () => {
     const plain = turn().filter((e) => e.kind !== 'history.compacted');
-    expect(compactedAfter(plain.slice(0, 4), AT)).toBeUndefined();
-    expect(compactedAfter(plain, AT)).toBeUndefined();
+    expect(compactedAfter(plain.slice(0, 4), AT)).toBe(false);
+    expect(compactedAfter(plain, AT)).toBe(false);
     expect(compactedAfter(record(...plain, ended()), AT)).toBe(false);
   });
 
@@ -184,6 +196,13 @@ describe('the summary in the conversation', () => {
     expect(fold(r.container)?.textContent).toContain('History compacted');
     expect(r.container.textContent).not.toContain('Primary Request');
   });
+
+  it('stays in the turn panel when the turn ended on it', async () => {
+    const s = session(record(...turn().slice(0, 6), ended()));
+    const r = await render(<RightPanel turn={s.turnsList[0]} session={s} totalTurns={1} />);
+    expect(fold(r.container)?.textContent).toContain('History compacted');
+    expect(r.container.textContent).not.toContain('Primary Request');
+  });
 });
 
 describe('getTurnText marks a history summary', () => {
@@ -230,12 +249,28 @@ describe('getTurnText marks a history summary', () => {
     expect(reads.events).toBe(2);
   });
 
-  it('stops asking once the run ended without a compaction', async () => {
-    const events = record(...turn().filter((e) => e.kind !== 'history.compacted'), ended());
-    const { reads, src } = service({ replies: both, events });
-    await src.getTurnText('s', 'T1');
+  it('marks it when the service is not on UTC', async () => {
+    const { src } = service({ replies: both, events: turn().map(atOffset) });
+    expect((await src.getTurnText('s', 'T1')).replies?.[0].summary).toBeDefined();
+  });
+
+  // Control can write run.ended itself, before a runner's last events arrive.
+  it('marks it when the compaction is recorded after the run ended', async () => {
+    const state = { replies: both, events: record(...turn().filter((e) => e.kind !== 'history.compacted'), ended()) };
+    const { src } = service(state);
     expect((await src.getTurnText('s', 'T1')).replies?.[0].summary).toBeUndefined();
-    expect(reads.events).toBe(1);
+    state.events = record(...state.events, compacted('x2', '02'));
+    expect((await src.getTurnText('s', 'T1')).replies?.[0].summary).toBeDefined();
+  });
+
+  // Stopped after the compaction, before the agent said anything more: the
+  // service gives the last answer as the turn's reply.
+  it('is not the reply of a turn that ended on it', async () => {
+    const cut = record(...turn().slice(0, 6), ended());
+    const { src } = service({ replies: both.slice(0, 1), events: cut });
+    const t = await src.getTurnText('s', 'T1');
+    expect(t.reply).toBeUndefined();
+    expect(t.replies?.[0].summary).toBeDefined();
   });
 
   it('keeps the turn’s text when its events cannot be read', async () => {

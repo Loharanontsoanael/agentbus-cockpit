@@ -4,7 +4,7 @@ import { ChevIcon, CopyButton, DownIcon } from './Icons';
 import { Markdown } from './Markdown';
 
 // The summary the agent wrote when its history was compacted: one line, the
-// summary behind a click. A click on it does not open the turn.
+// summary behind a click. That click does not open the turn.
 export const HistorySummary: React.FC<{
   summary: string;
   time: string;
